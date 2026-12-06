@@ -130,3 +130,30 @@ func TestWatcherRunStops(t *testing.T) {
 		t.Fatal("Run did not stop when its context was cancelled")
 	}
 }
+
+func TestWatcherPublishesClaimHeaderChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	g := gw("edge", "infra", "app.ts.net")
+	r := route("app", "infra", "edge", []string{"app.ts.net"}, rule("app-svc", 80))
+	s := svc("app-svc", "infra", 80)
+	w := newWatcher(t, g, &r, &s)
+	if err := w.Refresh(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	first := w.Revision()
+	if err := w.Client.Get(ctx, client.ObjectKeyFromObject(&r), &r); err != nil {
+		t.Fatalf("get route: %v", err)
+	}
+	r.Annotations = map[string]string{gateway.ClaimHeadersAnnotation: "X-Verified-User=email"}
+	if err := w.Client.Update(ctx, &r); err != nil {
+		t.Fatalf("update route: %v", err)
+	}
+	if err := w.Refresh(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	routes := w.Routes()
+	if w.Revision() != first+1 || len(routes) != 1 || routes[0].ClaimHeaders["X-Verified-User"] != "email" {
+		t.Fatalf("claim-only update was not published: revision %d, routes %v", w.Revision(), routes)
+	}
+}

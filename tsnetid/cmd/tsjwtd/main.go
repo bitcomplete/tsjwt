@@ -91,7 +91,7 @@ func run() error {
 		return fmt.Errorf("parse -upstream: %w", err)
 	}
 
-	policy, err := tsjwt.LoadPolicyFile(*tenantCfg)
+	policy, err := tsjwt.NewPolicySource(*tenantCfg)
 	if err != nil {
 		return err
 	}
@@ -281,6 +281,7 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	go policy.Run(ctx)
 	go rotateLoop(ctx, keySet, *rotate)
 
 	if published != nil {

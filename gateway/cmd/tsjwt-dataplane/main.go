@@ -67,6 +67,7 @@ func run() error {
 		resync      = flag.Duration("resync", 5*time.Second, "how often to re-read routes")
 		keyTags     = flag.String("key-tags", "", "comma-separated tags for an auth key minted at startup")
 		shareCM     = flag.String("share-keys", "", "publish verification keys to this ConfigMap")
+		shareCMUID  = flag.String("share-keys-uid", "", "expected UID of a controller-managed key ConfigMap")
 		plaintext   = flag.Bool("plaintext", false, "serve HTTP instead of HTTPS")
 		jwksTLS     = flag.Bool("jwks-tls", false, "serve the key set over HTTPS, using this node's own certificate")
 	)
@@ -92,7 +93,7 @@ func run() error {
 		return fmt.Errorf("-overlap (%s) must exceed -ttl (%s)", *overlap, *ttl)
 	}
 
-	policy, err := tsjwt.LoadPolicyFile(*tenants)
+	policy, err := tsjwt.NewPolicySource(*tenants)
 	if err != nil {
 		return err
 	}
@@ -148,6 +149,7 @@ func run() error {
 		if serr != nil {
 			return serr
 		}
+		store.ExpectedUID = *shareCMUID
 		replica := os.Getenv("POD_NAME")
 		if replica == "" {
 			replica = *hostname + "-" + strconv.Itoa(os.Getpid())
@@ -247,6 +249,7 @@ func run() error {
 		}
 	}
 	go source.Run(ctx)
+	go policy.Run(ctx)
 	go rotateLoop(ctx, keySet, *rotate)
 	if published != nil {
 		go published.Run(ctx, func(err error) {
@@ -297,6 +300,9 @@ func run() error {
 		stale := ""
 		if source.ServingFromCache() {
 			stale = " (from cache: the rendered table is unreadable)"
+		}
+		if policy.LastError() != nil {
+			stale += " (tenant policy stale: using last valid policy)"
 		}
 		fmt.Fprintf(w, "ok: %d routes at revision %d%s\n",
 			len(dyn.Routes()), source.Revision(), stale)

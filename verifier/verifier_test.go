@@ -343,6 +343,58 @@ func TestVerifyRejectsReplayedToken(t *testing.T) {
 	}
 }
 
+type recordReplayDeadline struct {
+	id         string
+	validUntil time.Time
+}
+
+func (r *recordReplayDeadline) Seen(id string, validUntil time.Time) bool {
+	r.id = id
+	r.validUntil = validUntil
+	return false
+}
+
+func TestVerifyRecordsReplayAcceptanceDeadline(t *testing.T) {
+	t.Parallel()
+	keySet, err := keys.NewSet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := mintToken(keySet, "myapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		leeway, want time.Duration
+	}{
+		{name: "default", want: time.Minute},
+		{name: "configured", leeway: 7 * time.Second, want: 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replay := new(recordReplayDeadline)
+			v, err := verifier.New(verifier.Config{
+				Issuer: "https://example.com", Audience: "myapp",
+				Keys:   verifier.LocalKeys{Set: keySet},
+				Replay: replay, Leeway: tc.leeway,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims, err := v.Verify(context.Background(), token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := time.Unix(claims.Expiry, 0).Add(tc.want)
+			if replay.id != claims.ID || !replay.validUntil.Equal(want) {
+				t.Errorf("ReplayGuard got (%q, %v), want (%q, %v)", replay.id,
+					replay.validUntil, claims.ID, want)
+			}
+		})
+	}
+}
+
 func TestMemoryReplayGuard(t *testing.T) {
 	guard := verifier.NewMemoryReplayGuard()
 

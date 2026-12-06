@@ -67,8 +67,11 @@ generic library has no business choosing.
 
 * **A stolen device.** A person with an unlocked device gets the identity of
   the owner. This is true for each design of this type.
-* **Revocation that is faster than expiry.** There is no deny list. The
-  short lifetime is the control.
+* **Revocation of already issued assertions.** There is no deny list.
+  A valid tenant policy update limits new assertions after each signer
+  reads it. An unreadable or invalid update is logged and leaves the last
+  valid policy active. An already issued assertion can still verify
+  through expiry and configured verifier leeway.
 * **Authorization for each action.** Roles are not precise. An application
   must do more work for a rule like "may silence this alert, but not that
   alert".
@@ -117,7 +120,11 @@ identity header works behind the gateway unchanged. Read it as what it is: a
 backend reading that header still trusts its network position, and only
 verifying the assertion removes that. The gateway strips the union of every
 claim header any route writes, before routing, so a caller cannot supply one
-that a different route sets.
+that a different route sets. Because this affects the whole Gateway, custom
+header names on routes from other namespaces require explicit Gateway-owner
+approval. Grant authority to edit routes in the Gateway namespace only to
+trusted operators. Claim mappings cannot use reserved credential, protocol
+or forwarding headers or the signed assertion header.
 
 **Replicas share public keys, never the private one.** Each replica makes its
 own signing key and keeps it in memory. Only public keys go to the shared
@@ -154,3 +161,19 @@ relation to each other. The test shows that:
 A second test makes sure the header removal works. We disabled the removal,
 and the test failed. A test that stays green when you break the code does
 not prove anything.
+
+### Gateway verification-key store upgrades
+
+The Gateway controller creates a separate ConfigMap for each Gateway's
+verification keys. It gives the data plane read and patch access to that
+object only, and pins the object by UID. A replacement with the same name
+is not the same store. The controller never imports keys from the legacy
+name-based store.
+
+Upgrade the controller and data-plane image together. The first reconcile
+moves an existing Gateway to a new empty store and rolls its pod template.
+Previously issued tokens may stop verifying before their usual expiry;
+schedule that first rollout in a low-traffic window and allow clients to
+retry through the Gateway to obtain a fresh assertion. Do not copy old
+store entries to the new object. Standalone configurations that explicitly
+manage their own shared store are outside this Gateway migration.

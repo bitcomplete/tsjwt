@@ -127,6 +127,9 @@ func New(cfg Config) (*Proxy, error) {
 	}
 	for _, rt := range router.Routes() {
 		for h := range rt.ClaimHeaders {
+			if sameFieldName(h, cfg.Header) {
+				return nil, fmt.Errorf("proxy: route %q: claim header %q conflicts with the assertion header", rt.Name, h)
+			}
 			p.claimHeaders[h] = struct{}{}
 		}
 	}

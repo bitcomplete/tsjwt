@@ -22,7 +22,8 @@ type RemoteKeys struct {
 	// https://<signer>/.well-known/jwks.json. Required.
 	URL string
 
-	// Client is the HTTP client. Nil means a client with a 10s timeout.
+	// Client is the HTTP client. Nil means a client with default transport.
+	// Every key set fetch has a 10s deadline, independent of its callers.
 	Client *http.Client
 
 	// TTL is how long a fetched set is reused. It must be shorter than
@@ -32,7 +33,8 @@ type RemoteKeys struct {
 
 	// MinRefetch bounds how often an unknown kid may trigger a fetch, so
 	// that a stream of tokens naming unknown kids cannot be used to force
-	// load onto the signer. Default 30 seconds.
+	// load onto the signer. Default 30 seconds. Failed refreshes instead
+	// use a retry delay of at most one second.
 	MinRefetch time.Duration
 
 	// MaxStale is an absolute ceiling on how long a cached key set is served
@@ -46,10 +48,16 @@ type RemoteKeys struct {
 	// Now replaces the time source. For tests.
 	Now func() time.Time
 
-	mu        sync.RWMutex
-	byKid     map[string]*ecdsa.PublicKey
-	fetchedAt time.Time
-	lastTry   time.Time
+	mu          sync.RWMutex
+	byKid       map[string]*ecdsa.PublicKey
+	fetchedAt   time.Time
+	nextRefetch time.Time
+	inflight    *keyRefresh
+}
+
+type keyRefresh struct {
+	done chan struct{}
+	err  error // published by closing done
 }
 
 // Key implements [KeySource].
@@ -68,88 +76,126 @@ func (r *RemoteKeys) Key(ctx context.Context, kid string) (*ecdsa.PublicKey, err
 	now := r.now()
 
 	r.mu.RLock()
-	k, ok := r.byKid[kid]
+	k, known := r.byKid[kid]
 	fresh := now.Sub(r.fetchedAt) < ttl
 	r.mu.RUnlock()
-	if ok && fresh {
+	if known && fresh {
 		return k, nil
 	}
-	if ok && !fresh {
-		// The key is known but the set is stale. Serve it and let the
-		// refresh below happen; a known kid is not a rotation signal.
-		if err := r.refresh(ctx, false); err != nil {
-			// A failed refresh does not advance fetchedAt, so serve the cached
-			// key only until it reaches the absolute staleness ceiling. Past
-			// it, refuse even though the endpoint is down: a rotated or revoked
-			// key must not stay trusted indefinitely while the signer is
-			// unreachable.
-			r.mu.RLock()
-			age := r.now().Sub(r.fetchedAt)
-			r.mu.RUnlock()
+
+	err := r.refresh(ctx, kid, ttl)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%w: waiting for key set: %w", tsjwt.ErrNoKey, ctx.Err())
+	}
+
+	// Always read from the current set. A refresh may have withdrawn a
+	// previously cached key while this lookup was waiting.
+	r.mu.RLock()
+	k, found := r.byKid[kid]
+	age := r.now().Sub(r.fetchedAt)
+	r.mu.RUnlock()
+	if err != nil {
+		if known && found {
+			// A failed refresh does not advance fetchedAt, so a cached
+			// key is usable only up to the absolute staleness ceiling.
 			if age <= maxStale {
-				return k, nil // stale but within the ceiling
+				return k, nil
 			}
 			return nil, fmt.Errorf("%w: cached key set is %s old (ceiling %s) and %s is unreachable: %v",
 				tsjwt.ErrNoKey, age.Round(time.Second), maxStale, r.URL, err)
 		}
-		r.mu.RLock()
-		defer r.mu.RUnlock()
-		if k2, ok := r.byKid[kid]; ok {
-			return k2, nil
-		}
-		return nil, fmt.Errorf("%w: kid %q was withdrawn", tsjwt.ErrNoKey, kid)
-	}
-
-	// Unknown kid: refetch, rate limited.
-	if err := r.refresh(ctx, true); err != nil {
 		return nil, err
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if k, ok := r.byKid[kid]; ok {
+	if found {
 		return k, nil
 	}
 	return nil, fmt.Errorf("%w: kid %q is not in the published set", tsjwt.ErrNoKey, kid)
 }
 
-// refresh fetches the key set. When rateLimit is set, a fetch is skipped if
-// one was attempted within MinRefetch.
-func (r *RemoteKeys) refresh(ctx context.Context, rateLimit bool) error {
+// refresh joins the same bounded fetch for all callers. Each caller can stop
+// waiting without canceling the shared fetch or its eventual cache update.
+func (r *RemoteKeys) refresh(ctx context.Context, kid string, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: waiting for key set: %w", tsjwt.ErrNoKey, err)
+	}
 	minGap := r.MinRefetch
 	if minGap <= 0 {
 		minGap = 30 * time.Second
 	}
-	now := r.now()
 
 	r.mu.Lock()
-	if rateLimit && !r.lastTry.IsZero() && now.Sub(r.lastTry) < minGap {
+	now := r.now()
+	_, known := r.byKid[kid]
+	// A different lookup may have already refreshed after our cache read.
+	if known && now.Sub(r.fetchedAt) < ttl {
 		r.mu.Unlock()
-		return fmt.Errorf("%w: key set refetch is rate limited", tsjwt.ErrNoKey)
+		return nil
 	}
-	r.lastTry = now
+	f := r.inflight
+	if f == nil {
+		// A known, stale key follows TTL rather than the unknown-key
+		// throttle. Check for an in-flight fetch first so a caller can
+		// share a fetch even when it could not start one itself.
+		if !known && now.Before(r.nextRefetch) {
+			r.mu.Unlock()
+			return fmt.Errorf("%w: key set refetch is rate limited", tsjwt.ErrNoKey)
+		}
+		f = &keyRefresh{done: make(chan struct{})}
+		r.inflight = f
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		go r.finishRefresh(fetchCtx, cancel, f, minGap)
+	}
 	r.mu.Unlock()
 
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		return fmt.Errorf("%w: waiting for key set: %w", tsjwt.ErrNoKey, ctx.Err())
+	}
+}
+
+func (r *RemoteKeys) finishRefresh(ctx context.Context, cancel context.CancelFunc, f *keyRefresh, minGap time.Duration) {
+	defer cancel()
+	parsed, err := r.fetch(ctx)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	if err == nil {
+		r.byKid = parsed
+		r.fetchedAt = now
+		r.nextRefetch = now.Add(minGap)
+	} else {
+		r.nextRefetch = now.Add(min(minGap, time.Second))
+	}
+	f.err = err
+	r.inflight = nil
+	close(f.done)
+}
+
+func (r *RemoteKeys) fetch(ctx context.Context) (map[string]*ecdsa.PublicKey, error) {
 	cl := r.Client
 	if cl == nil {
-		cl = &http.Client{Timeout: 10 * time.Second}
+		cl = &http.Client{}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.URL, nil)
 	if err != nil {
-		return fmt.Errorf("%w: %v", tsjwt.ErrNoKey, err)
+		return nil, fmt.Errorf("%w: %v", tsjwt.ErrNoKey, err)
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: fetch key set: %v", tsjwt.ErrNoKey, err)
+		return nil, fmt.Errorf("%w: fetch key set: %v", tsjwt.ErrNoKey, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: key set returned %s", tsjwt.ErrNoKey, resp.Status)
+		return nil, fmt.Errorf("%w: key set returned %s", tsjwt.ErrNoKey, resp.Status)
 	}
 	var set keys.JWKS
 	// A key set is small. Cap the read so a hostile or broken endpoint
 	// cannot exhaust memory here.
 	if err := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 1<<20)).Decode(&set); err != nil {
-		return fmt.Errorf("%w: key set is not JSON: %v", tsjwt.ErrNoKey, err)
+		return nil, fmt.Errorf("%w: key set is not JSON: %v", tsjwt.ErrNoKey, err)
 	}
 
 	parsed := make(map[string]*ecdsa.PublicKey, len(set.Keys))
@@ -164,14 +210,10 @@ func (r *RemoteKeys) refresh(ctx context.Context, rateLimit bool) error {
 		parsed[jwk.Kid] = pub
 	}
 	if len(parsed) == 0 {
-		return fmt.Errorf("%w: key set held no usable ES256 key", tsjwt.ErrNoKey)
+		return nil, fmt.Errorf("%w: key set held no usable ES256 key", tsjwt.ErrNoKey)
 	}
 
-	r.mu.Lock()
-	r.byKid = parsed
-	r.fetchedAt = r.now()
-	r.mu.Unlock()
-	return nil
+	return parsed, nil
 }
 
 func (r *RemoteKeys) now() time.Time {

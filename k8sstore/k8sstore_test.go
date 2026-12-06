@@ -224,3 +224,46 @@ func TestSaveConflictIsErrConflict(t *testing.T) {
 		t.Fatalf("err = %v, want ErrConflict", err)
 	}
 }
+
+func TestManagedStorePatchesPinnedObject(t *testing.T) {
+	api := &fakeAPI{status: http.StatusOK, body: "{}"}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	store := storeAt(srv.URL, tokenFile(t, "t"))
+	store.ExpectedUID = "expected"
+	if err := store.Save(context.Background(), nil, ""); err == nil {
+		t.Fatal("managed store accepted a write without a version")
+	}
+	if err := store.Save(context.Background(), nil, "7"); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.method) != 1 || api.method[0] != http.MethodPatch {
+		t.Fatalf("managed store must only patch: %v", api.method)
+	}
+}
+
+func TestManagedStoreRequiresExpectedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    int
+		body    string
+		wantErr bool
+	}{
+		{"current", http.StatusOK, `{"metadata":{"uid":"expected","resourceVersion":"7"}}`, false},
+		{"different identity", http.StatusOK, `{"metadata":{"uid":"other","resourceVersion":"7"}}`, true},
+		{"missing", http.StatusNotFound, "{}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(&fakeAPI{status: tc.code, body: tc.body})
+			defer srv.Close()
+			store := storeAt(srv.URL, tokenFile(t, "t"))
+			store.ExpectedUID = "expected"
+			_, version, err := store.Load(context.Background())
+			if (err != nil) != tc.wantErr || (!tc.wantErr && version != "7") {
+				t.Fatalf("version=%q err=%v, wantErr=%v", version, err, tc.wantErr)
+			}
+		})
+	}
+}

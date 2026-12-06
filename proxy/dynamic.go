@@ -10,8 +10,9 @@ import (
 //
 // Rebuilding the proxy is cheap but replacing the process is not: this one is
 // a node on a private network, and restarting it drops that node. So a route
-// change swaps a pointer, and requests already in flight finish against the
-// table they started on.
+// change swaps a pointer, and requests already in flight use the table they
+// started on. A WaitGate can refuse new demand for an upstream removed during
+// the swap; it preserves demand already registered before the swap.
 type Dynamic struct {
 	cfg     Config
 	current atomic.Pointer[Proxy]
@@ -19,6 +20,8 @@ type Dynamic struct {
 
 // NewDynamic returns a proxy that starts with routes and can be given more
 // later. cfg must not set Router or Upstream; the routes come from Set.
+// If cfg.Gate is a *WaitGate, dedicate it to this Dynamic so its metrics follow
+// the routes currently being served.
 func NewDynamic(cfg Config, routes []Route) (*Dynamic, error) {
 	d := &Dynamic{cfg: cfg}
 	if err := d.Set(routes); err != nil {
@@ -40,8 +43,7 @@ func (d *Dynamic) Set(routes []Route) error {
 	if len(routes) == 0 {
 		// A Gateway with no usable route should refuse requests rather
 		// than keep serving a table nobody can see any more.
-		cfg.Router = nil
-		d.current.Store(nil)
+		d.publish(nil)
 		return nil
 	}
 	router, err := NewRouter(routes...)
@@ -53,8 +55,20 @@ func (d *Dynamic) Set(routes []Route) error {
 	if err != nil {
 		return err
 	}
-	d.current.Store(p)
+	d.publish(p)
 	return nil
+}
+
+func (d *Dynamic) publish(p *Proxy) {
+	if gate, ok := d.cfg.Gate.(*WaitGate); ok && gate != nil {
+		var routes []Route
+		if p != nil {
+			routes = p.Router().Routes()
+		}
+		gate.setRoutes(routes, func() { d.current.Store(p) })
+		return
+	}
+	d.current.Store(p)
 }
 
 // Routes returns the table currently served.

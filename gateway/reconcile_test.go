@@ -243,21 +243,34 @@ func TestDataPlaneRoleCannotRewriteItsOwnRoutes(t *testing.T) {
 		t.Fatalf("keys Role: %v", err)
 	}
 
+	var sts appsv1.StatefulSet
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "infra", Name: "tsjwt-edge"}, &sts); err != nil {
+		t.Fatal(err)
+	}
+	store := sts.Annotations["tsjwt.dev/managed-key-store"]
+	if store == "" {
+		t.Fatal("missing controller-created key store")
+	}
+	var cm corev1.ConfigMap
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "infra", Name: store}, &cm); err != nil || !metav1.IsControlledBy(&cm, g) {
+		t.Fatalf("key store must exist and belong to the Gateway: %v", err)
+	}
 	for _, rule := range role.Rules {
 		for _, verb := range rule.Verbs {
-			if verb == "create" {
-				continue // create cannot be name-scoped by the API
+			if verb != "get" && verb != "patch" {
+				t.Fatalf("unexpected ConfigMap permission %q", verb)
 			}
-			if len(rule.ResourceNames) == 0 {
-				t.Fatalf("verb %q is granted on every ConfigMap in the namespace, "+
-					"including the data plane's own route table", verb)
-			}
-			for _, n := range rule.ResourceNames {
-				if n != "tsjwt-edge-keys" {
-					t.Fatalf("verb %q reaches %q, which is not the key set", verb, n)
-				}
+			if len(rule.ResourceNames) != 1 || rule.ResourceNames[0] != store {
+				t.Fatalf("permission %q must cover only %q: %v", verb, store, rule.ResourceNames)
 			}
 		}
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "infra", Name: "edge"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "infra", Name: "tsjwt-edge"}, &sts); err != nil ||
+		sts.Annotations["tsjwt.dev/managed-key-store"] != store {
+		t.Fatalf("reconcile must preserve the existing trusted store: %v", err)
 	}
 
 	var rb rbacv1.RoleBinding

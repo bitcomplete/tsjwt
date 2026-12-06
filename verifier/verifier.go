@@ -59,9 +59,9 @@ type Config struct {
 // ReplayGuard records token ids that have been presented, so that a captured
 // token cannot be used twice.
 type ReplayGuard interface {
-	// Seen records jti as used until exp, and reports whether it had
-	// already been recorded.
-	Seen(jti string, exp time.Time) bool
+	// Seen records jti as used through validUntil, and reports whether it
+	// had already been recorded. validUntil includes the verifier's leeway.
+	Seen(jti string, validUntil time.Time) bool
 }
 
 // Verifier checks tokens.
@@ -132,7 +132,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (tsjwt.Claims, erro
 		return zero, fmt.Errorf("%w: token has no jti", tsjwt.ErrInvalidToken)
 	}
 	now := v.cfg.Now()
-	if c.Expiry == 0 || now.After(time.Unix(c.Expiry, 0).Add(v.cfg.Leeway)) {
+	validUntil := time.Unix(c.Expiry, 0).Add(v.cfg.Leeway)
+	if c.Expiry == 0 || now.After(validUntil) {
 		return zero, fmt.Errorf("%w: expired", tsjwt.ErrInvalidToken)
 	}
 	if c.NotBefore != 0 && now.Add(v.cfg.Leeway).Before(time.Unix(c.NotBefore, 0)) {
@@ -163,7 +164,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (tsjwt.Claims, erro
 			return zero, fmt.Errorf("%w: expiry is beyond the max lifetime from now", tsjwt.ErrInvalidToken)
 		}
 	}
-	if v.cfg.Replay != nil && v.cfg.Replay.Seen(c.ID, time.Unix(c.Expiry, 0)) {
+	if v.cfg.Replay != nil && v.cfg.Replay.Seen(c.ID, validUntil) {
 		return zero, fmt.Errorf("%w: token id replayed", tsjwt.ErrInvalidToken)
 	}
 	return c, nil
@@ -185,7 +186,7 @@ func NewMemoryReplayGuard() *MemoryReplayGuard {
 }
 
 // Seen implements [ReplayGuard].
-func (g *MemoryReplayGuard) Seen(jti string, exp time.Time) bool {
+func (g *MemoryReplayGuard) Seen(jti string, validUntil time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
@@ -197,7 +198,7 @@ func (g *MemoryReplayGuard) Seen(jti string, exp time.Time) bool {
 	if _, dup := g.seen[jti]; dup {
 		return true
 	}
-	g.seen[jti] = exp
+	g.seen[jti] = validUntil
 	return false
 }
 

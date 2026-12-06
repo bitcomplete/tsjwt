@@ -341,3 +341,86 @@ func TestWaitingRequestPreservesSelectedTenant(t *testing.T) {
 		})
 	}
 }
+
+func TestDynamicWaitGateRetainsOnlyConfiguredIdleMetrics(t *testing.T) {
+	g := waitGate(t, func(context.Context, *url.URL) error { return nil }, 2)
+	first, _ := url.Parse("http://first.test")
+	second, _ := url.Parse("http://second.test")
+	a := proxy.Route{Name: "first", Upstream: first, Audience: "first"}
+	alias := proxy.Route{Name: "alias", PathPrefix: "/alias", Upstream: first, Audience: "first"}
+	b := proxy.Route{Name: "second", Upstream: second, Audience: "second"}
+	d, err := proxy.NewDynamic(proxy.Config{Signer: dynamicSigner(t), Gate: g}, []proxy.Route{a, alias})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := g.Acquire(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	const zero = `tsjwt_backend_active_requests{upstream="http://first.test"} 0`
+	if err := d.Set([]proxy.Route{alias}); err != nil {
+		t.Fatal(err)
+	}
+	awaitMetric(t, g, zero)
+	if err := d.Set([]proxy.Route{{Name: "broken", Upstream: second}}); err == nil {
+		t.Fatal("invalid route table accepted")
+	}
+	awaitMetric(t, g, zero)
+	if err := d.Set([]proxy.Route{b}); err != nil {
+		t.Fatal(err)
+	}
+	if got := gateMetrics(g); got != "" {
+		t.Fatalf("removed upstream metrics: %s", got)
+	}
+	release, err = g.Acquire(context.Background(), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Set(nil); err != nil {
+		t.Fatal(err)
+	}
+	awaitMetric(t, g, `tsjwt_backend_active_requests{upstream="http://second.test"} 1`)
+	release()
+	if got := gateMetrics(g); got != "" {
+		t.Fatalf("drained upstream metrics: %s", got)
+	}
+}
+
+func TestDynamicWaitGateDrainsRemovedPendingDemand(t *testing.T) {
+	started := make(chan struct{}, 1)
+	g := waitGate(t, func(ctx context.Context, _ *url.URL) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}, 2)
+	u, _ := url.Parse("http://app.test")
+	r := proxy.Route{Name: "app", Upstream: u, Audience: "app"}
+	d, err := proxy.NewDynamic(proxy.Config{Signer: dynamicSigner(t), Gate: g}, []proxy.Route{r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := g.Acquire(ctx, r); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("readiness did not start")
+	}
+	if err := d.Set(nil); err != nil {
+		t.Fatal(err)
+	}
+	awaitMetric(t, g, `tsjwt_backend_pending_requests{upstream="http://app.test"} 1`)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	if got := gateMetrics(g); got != "" {
+		t.Fatalf("drained upstream metrics: %s", got)
+	}
+}

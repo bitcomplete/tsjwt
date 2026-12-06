@@ -206,6 +206,10 @@ const BackendWaitAnnotation = "tsjwt.dev/backend-wait-timeout"
 // include the data plane's own route table — the one thing it must not be
 // able to rewrite.
 func KeysRole(gw *gwapi.Gateway) *rbacv1.Role {
+	return keysRoleFor(gw, names{gw}.keys())
+}
+
+func keysRoleFor(gw *gwapi.Gateway, store string) *rbacv1.Role {
 	n := names{gw}
 	return &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
@@ -213,18 +217,10 @@ func KeysRole(gw *gwapi.Gateway) *rbacv1.Role {
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
-				// create cannot be name-scoped by the API, so it is
-				// granted on the resource. The name-scoped verbs below
-				// are what keep this narrow.
-				APIGroups: []string{""},
-				Resources: []string{"configmaps"},
-				Verbs:     []string{"create"},
-			},
-			{
 				APIGroups:     []string{""},
 				Resources:     []string{"configmaps"},
-				ResourceNames: []string{n.keys()},
-				Verbs:         []string{"get", "update"},
+				ResourceNames: []string{store},
+				Verbs:         []string{"get", "patch"},
 			},
 		},
 	}

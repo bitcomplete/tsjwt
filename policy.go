@@ -1,9 +1,12 @@
 package tsjwt
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 )
 
 // PolicyFile is the on-disk tenant policy.
@@ -45,16 +48,32 @@ type PolicyTenant struct {
 // would grant less access than its author believed, and the failure would
 // show up as a confusing refusal rather than as a parse error.
 func LoadPolicyFile(path string) (TenantResolver, error) {
-	f, err := os.Open(path)
+	body, err := readPolicyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parsePolicyFile(path, body)
+}
+
+func readPolicyFile(path string) ([]byte, error) {
+	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("tsjwt: read tenant policy: %w", err)
 	}
-	defer f.Close()
+	return body, nil
+}
 
+func parsePolicyFile(path string, body []byte) (TenantResolver, error) {
 	var p PolicyFile
-	dec := json.NewDecoder(f)
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("tsjwt: parse tenant policy %s: %w", path, err)
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("expected exactly one JSON value")
+		}
 		return nil, fmt.Errorf("tsjwt: parse tenant policy %s: %w", path, err)
 	}
 	return p.Resolver()
@@ -66,9 +85,19 @@ func (p PolicyFile) Resolver() (TenantResolver, error) {
 		return nil, fmt.Errorf("tsjwt: tenant policy names no tenants")
 	}
 	var defaultID string
+	seenTenants := make(map[string]struct{}, len(p.Tenants))
 	for _, t := range p.Tenants {
 		if err := (Tenant{ID: t.ID}).Valid(); err != nil {
 			return nil, fmt.Errorf("tsjwt: tenant policy: %w", err)
+		}
+		if _, exists := seenTenants[t.ID]; exists {
+			return nil, fmt.Errorf("tsjwt: tenant policy names tenant %q twice", t.ID)
+		}
+		seenTenants[t.ID] = struct{}{}
+		for group, role := range t.Groups {
+			if strings.TrimSpace(group) == "" || strings.TrimSpace(role) == "" {
+				return nil, fmt.Errorf("tsjwt: tenant policy for %q contains an empty group or role", t.ID)
+			}
 		}
 		if t.Default {
 			if defaultID != "" {
@@ -77,6 +106,10 @@ func (p PolicyFile) Resolver() (TenantResolver, error) {
 			}
 			defaultID = t.ID
 		}
+	}
+
+	if len(p.Tenants) == 1 && p.DefaultRole != "" && strings.TrimSpace(p.DefaultRole) == "" {
+		return nil, fmt.Errorf("tsjwt: tenant policy contains an empty default role")
 	}
 
 	tenants := append([]PolicyTenant(nil), p.Tenants...)

@@ -78,6 +78,18 @@ func (r Route) Valid() error {
 	if r.PathPrefix != "" && !strings.HasPrefix(r.PathPrefix, "/") {
 		return fmt.Errorf("proxy: route %q: path prefix %q must start with /", r.Name, r.PathPrefix)
 	}
+	seenHeaders := make(map[string]bool, len(r.ClaimHeaders))
+	for name := range r.ClaimHeaders {
+		canonical, err := CanonicalClaimHeader(name)
+		if err != nil {
+			return fmt.Errorf("proxy: route %q: %w", r.Name, err)
+		}
+		comparison := strings.ToLower(strings.ReplaceAll(canonical, "_", "-"))
+		if seenHeaders[comparison] {
+			return fmt.Errorf("proxy: route %q: duplicate claim header %q", r.Name, canonical)
+		}
+		seenHeaders[comparison] = true
+	}
 	return nil
 }
 

@@ -54,6 +54,10 @@ const TenantAnnotation = "tsjwt.dev/tenant"
 // trusting its network position; a backend verifying the assertion is not.
 const ClaimHeadersAnnotation = "tsjwt.dev/claim-headers"
 
+// AllowedClaimHeadersAnnotation lists the exact claim header names a Gateway
+// owner reserves for identity migration on cross-namespace routes.
+const AllowedClaimHeadersAnnotation = "tsjwt.dev/allowed-claim-headers"
+
 // RouteError explains why one rule of an HTTPRoute could not be used. It is
 // reported back on the route's status rather than failing the whole table: a
 // single bad rule must not take down every other route on the Gateway.
@@ -83,6 +87,7 @@ func Translate(gw *gwapi.Gateway, routes []gwapi.HTTPRoute, services []corev1.Se
 	// Custom audiences a route may request are declared by the Gateway owner,
 	// not by the route author.
 	allowedAud := parseAllowedAudiences(gw.Annotations[AllowedAudiencesAnnotation])
+	allowedHeaders := parseAllowedClaimHeaders(gw.Annotations[AllowedClaimHeadersAnnotation])
 
 	var out []proxy.Route
 	var errs []RouteError
@@ -102,13 +107,13 @@ func Translate(gw *gwapi.Gateway, routes []gwapi.HTTPRoute, services []corev1.Se
 			errs = append(errs, RouteError{
 				Route:  r.Namespace + "/" + r.Name,
 				Reason: gwapi.RouteReasonNoMatchingListenerHostname,
-				Detail: "no hostname in this route overlaps a listener on the Gateway",
+				Detail: "no route hostname is permitted by its matching Gateway listeners; narrow an overlapping wildcard or catch-all",
 			})
 			continue
 		}
 
 		for ri, rule := range r.Spec.Rules {
-			built, err := translateRule(r, ri, rule, hostnames, svc, allowedAud)
+			built, err := translateRule(r, ri, rule, hostnames, svc, allowedAud, allowedHeaders, r.Namespace != gw.Namespace)
 			if err != nil {
 				errs = append(errs, *err)
 				continue
@@ -125,7 +130,7 @@ func Translate(gw *gwapi.Gateway, routes []gwapi.HTTPRoute, services []corev1.Se
 
 // translateRule turns one HTTPRouteRule into routes, one per path match.
 func translateRule(r *gwapi.HTTPRoute, ri int, rule gwapi.HTTPRouteRule,
-	hostnames []string, svc map[string]*corev1.Service, allowedAud map[string]struct{}) ([]proxy.Route, *RouteError) {
+	hostnames []string, svc map[string]*corev1.Service, allowedAud, allowedHeaders map[string]struct{}, externalNamespace bool) ([]proxy.Route, *RouteError) {
 
 	name := fmt.Sprintf("%s/%s#%d", r.Namespace, r.Name, ri)
 
@@ -201,7 +206,7 @@ func translateRule(r *gwapi.HTTPRoute, ri int, rule gwapi.HTTPRouteRule,
 		}
 	}
 	tenant := r.Annotations[TenantAnnotation]
-	claimHeaders, err := parseClaimHeaders(r.Annotations[ClaimHeadersAnnotation])
+	claimHeaders, err := parseClaimHeaders(r.Annotations[ClaimHeadersAnnotation], allowedHeaders, externalNamespace)
 	if err != nil {
 		return nil, &RouteError{name, gwapi.RouteReasonUnsupportedValue, err.Error()}
 	}
@@ -355,49 +360,86 @@ func admittingListeners(gw *gwapi.Gateway, routeNS string) []gwapi.Listener {
 	return out
 }
 
-// hostnamesFor intersects the route's hostnames with the Gateway's listeners,
-// as Gateway API requires: a route may only answer for names the Gateway
-// actually serves.
-//
-// The second result distinguishes the two ways the list can come back empty.
-// False means the route named hostnames and none of them overlap a listener.
-// True with an empty list means neither side named any, so the route answers
-// for whatever reaches the Gateway.
+// hostnamesFor intersects the route and listener hostnames, then removes
+// candidates that overlap the more specific hostname of a listener that
+// does not admit the route. The flattened route table cannot express
+// exclusions from a wildcard; a partially reserved candidate is omitted,
+// but any independently permitted narrower candidates still apply.
 func hostnamesFor(gw *gwapi.Gateway, r *gwapi.HTTPRoute) ([]string, bool) {
-	// Only listeners that admit this route's namespace count. A route admitted
-	// through a From=All listener must not borrow the hostname of a From=Same
-	// listener that would not have admitted it.
-	var listener []string
-	for _, l := range admittingListeners(gw, r.Namespace) {
-		if l.Hostname != nil && *l.Hostname != "" {
-			listener = append(listener, string(*l.Hostname))
+	if len(r.Spec.Hostnames) == 0 {
+		// Empty is an unconstrained hostname, not a literal DNS name.
+		return allowedHostnames(gw, r.Namespace, []gwapi.Hostname{""})
+	}
+	return allowedHostnames(gw, r.Namespace, r.Spec.Hostnames)
+}
+
+func allowedHostnames(gw *gwapi.Gateway, ns string, route []gwapi.Hostname) ([]string, bool) {
+	var admitted, reserved []string
+	var admitsAnyHost bool
+	for _, l := range gw.Spec.Listeners {
+		var hostname string
+		if l.Hostname != nil {
+			hostname = strings.ToLower(string(*l.Hostname))
+		}
+		if listenerAdmits(l, gw.Namespace, ns) {
+			if hostname == "" {
+				admitsAnyHost = true
+			} else {
+				admitted = append(admitted, hostname)
+			}
+		} else {
+			reserved = append(reserved, hostname)
 		}
 	}
-	var route []string
-	for _, h := range r.Spec.Hostnames {
-		route = append(route, string(h))
+	// Preserve the pre-existing narrowing when a route is also admitted
+	// by a named listener; this change must not widen any deployed route.
+	if len(admitted) == 0 && admitsAnyHost {
+		admitted = append(admitted, "")
 	}
-
-	switch {
-	case len(listener) == 0 && len(route) == 0:
-		// Neither constrains the name: answer for anything.
-		return nil, true
-	case len(listener) == 0:
-		return route, true
-	case len(route) == 0:
-		return listener, true
-	}
-
 	var out []string
 	for _, rh := range route {
-		for _, lh := range listener {
-			if h, ok := intersectHostname(rh, lh); ok {
-				out = append(out, h)
+		for _, lh := range admitted {
+			h, ok := intersectHostname(string(rh), lh)
+			if !ok || !hostnameAllowed(h, lh, reserved) {
+				continue
 			}
+			if h == "" {
+				// Route.Hostnames represents a catch-all with an empty list.
+				return nil, true
+			}
+			out = append(out, h)
 		}
 	}
 	out = dedupe(out)
 	return out, len(out) > 0
+}
+
+// Each candidate is justified by one admitting listener. Do not emit it if a
+// listener of equal or higher specificity reserves any part of it. If another,
+// more specific admitting listener permits a narrower name, its own candidate
+// will be considered separately above.
+func hostnameAllowed(candidate, admitting string, reserved []string) bool {
+	for _, hostname := range reserved {
+		if hostnameSpecificity(hostname) < hostnameSpecificity(admitting) {
+			continue
+		}
+		if _, overlaps := intersectHostname(candidate, hostname); overlaps {
+			return false
+		}
+	}
+	return true
+}
+
+func hostnameSpecificity(name string) int {
+	switch {
+	case name == "":
+		return 0
+	case strings.HasPrefix(name, "*."):
+		return len(name)
+	default:
+		// DNS hostnames and wildcard patterns are at most 253 bytes.
+		return 254
+	}
 }
 
 // intersectHostname returns the narrower of two names when they overlap.
@@ -405,6 +447,10 @@ func intersectHostname(a, b string) (string, bool) {
 	a, b = strings.ToLower(a), strings.ToLower(b)
 	aw, bw := strings.HasPrefix(a, "*."), strings.HasPrefix(b, "*.")
 	switch {
+	case a == "":
+		return b, true
+	case b == "":
+		return a, true
 	case !aw && !bw:
 		if a == b {
 			return a, true
@@ -493,10 +539,6 @@ func RenderFor(gateway string, revision int64, routes []proxy.Route) routetable.
 	return routetable.Render(gateway, revision, routes)
 }
 
-// parseClaimHeaders reads the claim-headers annotation.
-//
-// An unknown claim name is refused rather than ignored: a header that
-// silently never appears looks like the backend is at fault.
 // parseAllowedAudiences reads a Gateway's allowed-audiences annotation into a
 // set. An empty annotation is an empty set, so by default no custom audience is
 // permitted and routes fall back to their backend-derived audience.
@@ -510,7 +552,20 @@ func parseAllowedAudiences(v string) map[string]struct{} {
 	return out
 }
 
-func parseClaimHeaders(v string) (map[string]string, error) {
+func parseAllowedClaimHeaders(v string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	for _, name := range strings.Split(v, ",") {
+		canonical, err := proxy.CanonicalClaimHeader(strings.TrimSpace(name))
+		if err == nil {
+			allowed[canonical] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// parseClaimHeaders refuses unknown claims and ambiguous or unauthorized
+// names rather than silently rendering a route with different semantics.
+func parseClaimHeaders(v string, allowed map[string]struct{}, externalNamespace bool) (map[string]string, error) {
 	if strings.TrimSpace(v) == "" {
 		return nil, nil
 	}
@@ -519,6 +574,7 @@ func parseClaimHeaders(v string) (map[string]string, error) {
 		"node": true, "tenant": true, "tenants": true, "roles": true, "groups": true,
 	}
 	out := map[string]string{}
+	seen := map[string]bool{}
 	for _, pair := range strings.Split(v, ",") {
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
@@ -533,7 +589,21 @@ func parseClaimHeaders(v string) (map[string]string, error) {
 			return nil, fmt.Errorf("claim-headers: %q is not a claim that can be "+
 				"written to a header", claim)
 		}
-		out[header] = claim
+		canonical, err := proxy.CanonicalClaimHeader(header)
+		if err != nil {
+			return nil, fmt.Errorf("claim-headers: %w", err)
+		}
+		if externalNamespace {
+			if _, ok := allowed[canonical]; !ok {
+				return nil, fmt.Errorf("claim-headers: %q must be listed in the Gateway's %s annotation", canonical, AllowedClaimHeadersAnnotation)
+			}
+		}
+		comparison := strings.ToLower(strings.ReplaceAll(canonical, "_", "-"))
+		if seen[comparison] {
+			return nil, fmt.Errorf("claim-headers: duplicate name %q", canonical)
+		}
+		seen[comparison] = true
+		out[canonical] = claim
 	}
 	return out, nil
 }

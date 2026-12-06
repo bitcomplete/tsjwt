@@ -46,6 +46,8 @@ const (
 type Store struct {
 	// Name is the ConfigMap name. Required.
 	Name string
+	// ExpectedUID pins a controller-managed store to its Kubernetes identity.
+	ExpectedUID string
 	// Namespace defaults to the pod's own namespace.
 	Namespace string
 	// Host defaults to the in-cluster API server.
@@ -162,6 +164,7 @@ type configMap struct {
 		Name            string `json:"name"`
 		Namespace       string `json:"namespace,omitempty"`
 		ResourceVersion string `json:"resourceVersion,omitempty"`
+		UID             string `json:"uid,omitempty"`
 	} `json:"metadata"`
 	Data map[string]string `json:"data,omitempty"`
 }
@@ -176,6 +179,9 @@ func (s *Store) Load(ctx context.Context) ([]keys.Entry, string, error) {
 		return nil, "", fmt.Errorf("k8sstore: load: %w", err)
 	}
 	if code == http.StatusNotFound {
+		if s.ExpectedUID != "" {
+			return nil, "", fmt.Errorf("k8sstore: managed ConfigMap is missing")
+		}
 		return nil, "", nil
 	}
 	if code != http.StatusOK {
@@ -184,6 +190,9 @@ func (s *Store) Load(ctx context.Context) ([]keys.Entry, string, error) {
 	var cm configMap
 	if err := json.Unmarshal(body, &cm); err != nil {
 		return nil, "", fmt.Errorf("k8sstore: parse ConfigMap: %w", err)
+	}
+	if s.ExpectedUID != "" && cm.Metadata.UID != s.ExpectedUID {
+		return nil, "", fmt.Errorf("k8sstore: managed ConfigMap UID does not match")
 	}
 	entries, err := keys.UnmarshalEntries([]byte(cm.Data[dataKey]))
 	if err != nil {
@@ -203,6 +212,7 @@ func (s *Store) Save(ctx context.Context, entries []keys.Entry, version string) 
 	cm.Metadata.Name = s.Name
 	cm.Metadata.Namespace = s.Namespace
 	cm.Metadata.ResourceVersion = version
+	cm.Metadata.UID = s.ExpectedUID
 	cm.Data = map[string]string{dataKey: string(payload)}
 	body, err := json.Marshal(cm)
 	if err != nil {
@@ -210,14 +220,21 @@ func (s *Store) Save(ctx context.Context, entries []keys.Entry, version string) 
 	}
 
 	method, url := http.MethodPut, s.url()
-	if version == "" {
+	contentType := "application/json"
+	if s.ExpectedUID != "" {
+		if version == "" {
+			return fmt.Errorf("k8sstore: managed ConfigMap requires a resource version")
+		}
+		method = http.MethodPatch
+		contentType = "application/merge-patch+json"
+	} else if version == "" {
 		// Create. A 409 here means another replica created it first,
 		// which is the same "reload and retry" situation as a stale
 		// update.
 		method = http.MethodPost
 		url = fmt.Sprintf("%s/api/v1/namespaces/%s/configmaps", s.Host, s.Namespace)
 	}
-	code, respBody, err := s.do(ctx, method, url, body, "application/json")
+	code, respBody, err := s.do(ctx, method, url, body, contentType)
 	if err != nil {
 		return fmt.Errorf("k8sstore: save: %w", err)
 	}

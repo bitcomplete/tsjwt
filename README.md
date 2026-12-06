@@ -144,6 +144,21 @@ deployment changes tenancy by changing a file, not the binary:
 }
 ```
 
+Both shipped signers (`tsjwtd` and `tsjwt-dataplane`) reload a valid policy
+from disk without a restart. They check the file every five seconds. A
+Kubernetes ConfigMap update also has to reach each pod's volume before
+that pod can read it. For a standalone file, write the replacement and
+rename it into place. If an update cannot be read or validated, the
+signer logs the failure and keeps its last valid policy. The Gateway
+dataplane also reports a stale policy in the `/readyz` body without
+removing the service endpoint.
+
+Removing a mapping stops new grants from affected signers after they load
+the valid update, provided no other rule grants the role. Already issued
+assertions remain valid through their verifier acceptance window. Verify
+that every signer applied a revocation rather than relying on the update
+being written.
+
 A caller may ask for a tenant, with `X-Tsjwt-Tenant` or `?tenant=`. The
 signer decides: a tenant the identity does not hold is refused with `403`.
 
@@ -291,13 +306,23 @@ Install with `kubectl apply -k gateway/deploy`, after the
 |---|---|
 | `tsjwt.dev/audience` | Override the derived audience |
 | `tsjwt.dev/tenant` | Pin the route to one tenant |
-| `tsjwt.dev/claim-headers` | Write claims into headers, e.g. `X-User=email` |
+| `tsjwt.dev/claim-headers` | On an HTTPRoute, write claims into headers, e.g. `X-User=email` |
+| `tsjwt.dev/allowed-claim-headers` | On a Gateway, comma-separated claim header names that routes in other namespaces may use, e.g. `X-User,X-Roles` |
 
 `claim-headers` is a **migration path**. It lets a backend that already
 trusts an identity header move behind the gateway unchanged, with the header
 now written from an identity the gateway established itself. A backend reading
 it is still trusting its network position; a backend verifying the assertion
 is not.
+
+On shared Gateways, reserve only names dedicated to identity claims: tsjwt
+strips those headers from all requests to this Gateway before forwarding.
+Routes outside the Gateway's namespace must have every claim header name
+explicitly listed by the Gateway owner. Add the names for existing
+cross-namespace mappings before upgrading; a route whose mapping is no longer
+permitted is rejected, not served without its identity headers. Same-namespace
+route authors are trusted to choose valid custom names. Protocol, credential
+and forwarding headers are reserved in both cases.
 
 ## Which binary
 

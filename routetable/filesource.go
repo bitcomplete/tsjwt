@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -191,6 +192,7 @@ func sameRoutes(a, b []proxy.Route) bool {
 			a[i].PathPrefix != b[i].PathPrefix ||
 			a[i].Audience != b[i].Audience ||
 			a[i].Tenant != b[i].Tenant ||
+			!maps.Equal(a[i].ClaimHeaders, b[i].ClaimHeaders) ||
 			a[i].Upstream.String() != b[i].Upstream.String() ||
 			len(a[i].Hostnames) != len(b[i].Hostnames) {
 			return false

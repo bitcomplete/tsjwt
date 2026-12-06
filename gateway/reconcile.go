@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/bitcomplete/tsjwt/routetable"
 	appsv1 "k8s.io/api/apps/v1"
@@ -108,12 +110,27 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, fmt.Errorf("data plane ServiceAccount: %w", err)
 	}
 
-	// The data plane publishes its verification keys, so it needs a Role
-	// naming exactly that ConfigMap. Provisioned per Gateway because the
-	// name depends on the Gateway.
-	role := KeysRole(&gw)
+	want, err := StatefulSet(&gw, r.Config, r.TenantsConfigMap)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	store, err := r.keyStore(ctx, &gw, want.Name)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("keys ConfigMap: %w", err)
+	}
+	container := &want.Spec.Template.Spec.Containers[0]
+	for i, arg := range container.Args {
+		if strings.HasPrefix(arg, "-share-keys=") {
+			container.Args[i] = "-share-keys=" + store.Name
+		}
+	}
+	container.Args = append(container.Args, "-share-keys-uid="+string(store.UID))
+
+	// Only the controller creates the store. The data plane can read and
+	// patch the data of the specific object it was given.
+	role := keysRoleFor(&gw, store.Name)
 	if err := r.apply(ctx, &gw, role, func() error {
-		role.Rules = KeysRole(&gw).Rules
+		role.Rules = keysRoleFor(&gw, store.Name).Rules
 		return nil
 	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("keys Role: %w", err)
@@ -136,10 +153,6 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, fmt.Errorf("service: %w", err)
 	}
 
-	want, err := StatefulSet(&gw, r.Config, r.TenantsConfigMap)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
 		Name: want.Name, Namespace: want.Namespace}}
 	if err := r.apply(ctx, &gw, sts, func() error {
@@ -148,6 +161,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// storage needs the Gateway recreating, and saying so beats
 		// failing every reconcile from here on.
 		sts.Labels = want.Labels
+		if sts.Annotations == nil {
+			sts.Annotations = map[string]string{}
+		}
+		sts.Annotations[keyStoreName] = store.Name
+		sts.Annotations[keyStoreUID] = string(store.UID)
 		sts.Spec.Replicas = want.Spec.Replicas
 		sts.Spec.Selector = want.Spec.Selector
 		sts.Spec.ServiceName = want.Spec.ServiceName
@@ -164,6 +182,42 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	l.Info("reconciled", "gateway", req.NamespacedName, "routes", routeCount,
 		"rejected", len(routeErrs))
 	return ctrl.Result{}, r.status(ctx, &gw, sts, routeCount)
+}
+
+const (
+	keyStoreName = "tsjwt.dev/managed-key-store"
+	keyStoreUID  = "tsjwt.dev/managed-key-store-uid"
+)
+
+// keyStore records the controller-created object's identity on the Gateway's
+// StatefulSet, not on a ConfigMap an unrelated namespace principal can create.
+func (r *GatewayReconciler) keyStore(ctx context.Context, gw *gwapi.Gateway, workload string) (*corev1.ConfigMap, error) {
+	var sts appsv1.StatefulSet
+	err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: workload}, &sts)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	if err == nil && metav1.IsControlledBy(&sts, gw) && sts.Annotations[keyStoreName] != "" {
+		var stored corev1.ConfigMap
+		err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: sts.Annotations[keyStoreName]}, &stored)
+		if err == nil && string(stored.UID) == sts.Annotations[keyStoreUID] && metav1.IsControlledBy(&stored, gw) {
+			return &stored, nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: "tsjwt-keys-" + strings.ToLower(rand.Text()), Namespace: gw.Namespace,
+		Labels: names{gw}.labels(),
+	}}
+	if err := controllerutil.SetControllerReference(gw, cm, r.Scheme()); err != nil {
+		return nil, err
+	}
+	if err := r.Create(ctx, cm); err != nil {
+		return nil, err
+	}
+	return cm, nil
 }
 
 // render resolves the Gateway's routes and returns the file the data plane

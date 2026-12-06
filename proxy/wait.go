@@ -43,12 +43,14 @@ type demand struct {
 
 // WaitGate shares readiness checks per upstream and exports demand in
 // Prometheus text format. Share one instance across dynamic route reloads.
-// Entries are retained to export explicit idle zeros; MaxBackends bounds
-// cardinality and new backends fail closed once the limit is reached.
+// Entries for configured upstreams are retained to export explicit idle zeros.
+// A Dynamic releases entries for removed upstreams once demand drains.
+// MaxBackends bounds cardinality, including entries still draining.
 type WaitGate struct {
-	cfg      WaitConfig
-	mu       sync.Mutex
-	backends map[string]*demand
+	cfg        WaitConfig
+	mu         sync.Mutex
+	backends   map[string]*demand
+	configured map[string]struct{} // nil until attached to a Dynamic
 }
 
 func NewWaitGate(cfg WaitConfig) (*WaitGate, error) {
@@ -59,6 +61,32 @@ func NewWaitGate(cfg WaitConfig) (*WaitGate, error) {
 		cfg.Ready = tcpReady
 	}
 	return &WaitGate{cfg: cfg, backends: make(map[string]*demand)}, nil
+}
+
+// setRoutes commits the upstream set and publishes its corresponding proxy as
+// one operation from the gate's point of view. In-flight requests already
+// counted by the gate keep their demand entries until they finish.
+func (g *WaitGate) setRoutes(routes []Route, publish func()) {
+	configured := make(map[string]struct{}, len(routes))
+	for _, route := range routes {
+		configured[route.Upstream.String()] = struct{}{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.configured = configured
+	for key, d := range g.backends {
+		g.pruneLocked(key, d)
+	}
+	publish()
+}
+
+func (g *WaitGate) pruneLocked(key string, d *demand) {
+	if g.configured == nil || d.pending != 0 || d.active != 0 {
+		return
+	}
+	if _, ok := g.configured[key]; !ok {
+		delete(g.backends, key)
+	}
 }
 
 func tcpReady(ctx context.Context, u *url.URL) error {
@@ -85,6 +113,12 @@ func (g *WaitGate) Acquire(ctx context.Context, r Route) (func(), error) {
 	}
 	key := r.Upstream.String()
 	g.mu.Lock()
+	if g.configured != nil {
+		if _, ok := g.configured[key]; !ok {
+			g.mu.Unlock()
+			return nil, fmt.Errorf("wait gate: upstream no longer configured")
+		}
+	}
 	d := g.backends[key]
 	if d == nil {
 		if len(g.backends) >= g.cfg.MaxBackends {
@@ -124,6 +158,7 @@ func (g *WaitGate) Acquire(ctx context.Context, r Route) (func(), error) {
 		d.active++
 	}
 	d.lastActivity = time.Now()
+	g.pruneLocked(key, d)
 	g.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -134,6 +169,7 @@ func (g *WaitGate) Acquire(ctx context.Context, r Route) (func(), error) {
 			g.mu.Lock()
 			d.active--
 			d.lastActivity = time.Now()
+			g.pruneLocked(key, d)
 			g.mu.Unlock()
 		})
 	}, nil
@@ -165,8 +201,9 @@ func (g *WaitGate) check(ctx context.Context, u *url.URL, d *demand, ready chan 
 	}
 }
 
-// ServeHTTP exposes only configured upstream labels, never caller-controlled
-// paths or host headers. Scrape on the internal operations listener.
+// ServeHTTP exposes only upstreams from route configuration, including
+// removed upstreams still draining. It never exposes caller-controlled paths
+// or host headers. Scrape on the internal operations listener.
 func (g *WaitGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	var out strings.Builder

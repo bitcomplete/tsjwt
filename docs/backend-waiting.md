@@ -43,12 +43,16 @@ These are process-local metrics keyed by configured upstream URL, shared across
 route reloads. The platform must map ExternalName bridges and alternate ingress
 paths to a stable backend identity and sum pending/active demand across them.
 Retain a nonzero recommendation for the chosen idle window using last activity.
-Metrics exist after the first authorized request, remain explicit zero when idle,
-and are absent after restart until demand is seen again. Missing/stale metrics
-must fail safe and never be converted to idle zero. Backends are retained for
-explicit zero publication; a process admits at most 256 unique upstreams over
-its lifetime, after which new ones return 503 until restarted. Labels never
-contain caller-supplied hosts or paths.
+Metrics exist after the first authorized request, remain explicit zero while
+configured and idle, and are absent after restart until demand is seen again.
+When a route reload drops the last route to an upstream, its metrics remain
+until pending and active requests finish, then the series is removed. Requests
+that have not yet entered the gate for an upstream removed during a reload
+return 503. Missing/stale metrics must fail safe and never be converted to
+idle zero. Each data plane admits at most 256 tracked upstreams, including any
+still draining; additional upstreams return 503 until capacity is available.
+This limit is shared by the Gateway's routes. Labels never contain
+caller-supplied hosts or paths.
 
 This feature does not scale applications, create HPAs, discover dependency
 workloads, or install a metrics adapter. In particular it cannot wake an app

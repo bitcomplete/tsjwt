@@ -1,6 +1,7 @@
 package routetable_test
 
 import (
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -166,5 +167,47 @@ func TestFileSourceNoChurnOnUnchangedFile(t *testing.T) {
 	}
 	if changes != 1 {
 		t.Fatalf("OnChange fired %d times for one table, want 1", changes)
+	}
+}
+
+func TestFileSourcePublishesAndCachesClaimHeaderChanges(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "routes.json")
+	cache := filepath.Join(dir, "cache", "routes.json")
+	up, _ := url.Parse("http://backend.ns.svc:80")
+	var changes int
+	var observed map[string]string
+	source := &routetable.FileSource{
+		Path: path, CachePath: cache,
+		OnChange: func(routes []proxy.Route) {
+			changes++
+			observed = routes[0].ClaimHeaders
+		},
+	}
+	for i, headers := range []map[string]string{
+		nil,
+		{"X-Verified-User": "email"},
+		{"X-Verified-User": "sub"},
+		nil,
+	} {
+		entry := proxy.Route{Name: "app", Upstream: up, Audience: "app", ClaimHeaders: headers}
+		if err := routetable.WriteRouteFile(path, routetable.Render("infra/edge", int64(i+1), []proxy.Route{entry})); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := source.Refresh(); err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+		if changes != i+1 || !maps.Equal(observed, headers) {
+			t.Fatalf("publish %d: %d changes and headers %v, want %v", i+1, changes, observed, headers)
+		}
+		restored := &routetable.FileSource{Path: path, CachePath: cache}
+		if err := restored.LoadCache(); err != nil {
+			t.Fatalf("load cache: %v", err)
+		}
+		routes := restored.Routes()
+		if len(routes) != 1 || !maps.Equal(routes[0].ClaimHeaders, headers) {
+			t.Fatalf("cached routes %v, want headers %v", routes, headers)
+		}
 	}
 }
